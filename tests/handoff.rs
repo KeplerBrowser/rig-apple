@@ -187,7 +187,8 @@ async fn native_tools_keep_distinct_names_and_structured_argument_schemas() {
     assert_eq!(filter["properties"]["score"]["type"], "number");
     assert_eq!(
         filter["properties"]["mode"]["enum"],
-        json!(["brief", "full"])
+        json!(["brief", "full"]),
+        "native schema: {parameters:#}"
     );
     assert_eq!(
         parameters["properties"]["labels"]["items"]["type"],
