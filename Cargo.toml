@@ -1,0 +1,25 @@
+[package]
+name = "rig-apple"
+version = "0.1.0"
+edition = "2021"
+description = "Apple Foundation Models provider for Rig"
+license = "MIT"
+repository = "https://github.com/KeplerBrowser/rig-apple"
+readme = "README.md"
+keywords = ["rig", "apple", "foundation-models", "llm", "on-device"]
+categories = ["api-bindings", "asynchronous"]
+include = ["src/**", "native/**", "build.rs", "examples/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "CONTRIBUTING.md", "LICENSE"]
+
+[dependencies]
+futures = "0.3"
+rig-core = { version = "=0.42.0", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "process", "io-util", "rt", "macros"] }
+
+[dev-dependencies]
+rig-agent = { version = "=0.42.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+default-target = "x86_64-unknown-linux-gnu"
