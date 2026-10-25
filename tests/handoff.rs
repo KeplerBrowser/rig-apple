@@ -134,6 +134,16 @@ fn call_ids(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
+fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    schema["$ref"]
+        .as_str()
+        .map(|reference| {
+            root.pointer(reference.strip_prefix('#').expect("local schema reference"))
+                .expect("referenced schema exists")
+        })
+        .unwrap_or(schema)
+}
+
 #[tokio::test]
 async fn native_tools_keep_distinct_names_and_structured_argument_schemas() {
     let run = start(true).await;
@@ -172,21 +182,27 @@ async fn native_tools_keep_distinct_names_and_structured_argument_schemas() {
     let parameters = &schemas[0]["parameters"];
     assert_eq!(parameters["required"], json!(["filter"]));
     assert_eq!(parameters["additionalProperties"], false);
-    let filter = &parameters["properties"]["filter"];
-    let filter = filter["$ref"]
-        .as_str()
-        .map(|reference| {
-            parameters
-                .pointer(reference.strip_prefix('#').unwrap())
-                .unwrap()
-        })
-        .unwrap_or(filter);
+    let filter = resolve_schema(parameters, &parameters["properties"]["filter"]);
     assert_eq!(filter["required"], json!(["mode"]));
     assert_eq!(filter["properties"]["count"]["type"], "integer");
     assert_eq!(filter["properties"]["enabled"]["type"], "boolean");
     assert_eq!(filter["properties"]["score"]["type"], "number");
+    // Apple can encode enums inline or through references and anyOf branches.
+    let mode = resolve_schema(parameters, &filter["properties"]["mode"]);
+    let variants = mode["anyOf"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(mode));
+    let choices = variants
+        .iter()
+        .flat_map(|variant| {
+            assert_eq!(variant["type"], "string");
+            variant["enum"].as_array().expect("string enum choices")
+        })
+        .cloned()
+        .collect();
     assert_eq!(
-        filter["properties"]["mode"]["enum"],
+        Value::Array(choices),
         json!(["brief", "full"]),
         "native schema: {parameters:#}"
     );
