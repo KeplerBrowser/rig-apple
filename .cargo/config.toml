@@ -1,0 +1,3 @@
+[env]
+# Link standalone tests and examples against the system Swift concurrency runtime.
+MACOSX_DEPLOYMENT_TARGET = { value = "14.0", force = false }

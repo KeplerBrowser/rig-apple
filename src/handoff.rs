@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")]
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -8,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use crate::{Client, NativeStatus, Session, SYSTEM};
 use futures::StreamExt;
 use rig_agent::{
     agent::MultiTurnStreamItem,
@@ -16,7 +15,6 @@ use rig_agent::{
     streaming::StreamingPrompt,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
-use rig_apple::{Client, NativeStatus, Session, SYSTEM};
 use rig_core::{
     completion::{CompletionModel, ToolDefinition},
     message::{AssistantContent, Message, UserContent},
@@ -24,7 +22,6 @@ use rig_core::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
-    process::Command,
     sync::{watch, Barrier, Notify},
     time::timeout,
 };
@@ -76,27 +73,18 @@ async fn start(scripted: bool) -> Session {
             .unwrap()
             .session()
             .await
-            .expect("native helper available");
+            .expect("native model available");
     }
-    let helper =
-        std::env::var_os("RIG_APPLE_HELPER").unwrap_or_else(|| rig_apple::BUNDLED_HELPER.into());
-    let mut command = Command::new(helper);
-    if scripted {
-        command.arg("--scripted");
-    }
-    timeout(Duration::from_secs(15), Session::spawn(command))
-        .await
-        .expect("helper startup timed out")
-        .expect("native helper available")
+    Session(crate::Shared::new(true).expect("scripted session available"))
 }
 
 async fn stopped(mut status: watch::Receiver<NativeStatus>) -> NativeStatus {
     timeout(
         Duration::from_secs(5),
-        status.wait_for(|state| state.exited),
+        status.wait_for(|state| state.settled),
     )
     .await
-    .expect("helper did not exit")
+    .expect("generation did not settle")
     .expect("supervisor remains observable");
     let result = status.borrow().clone();
     result
@@ -227,7 +215,13 @@ async fn unsupported_schema_constraints_fail_before_tools_execute() {
         .contains("Unsupported JSON Schema keywords: minLength"));
     let status = stopped(run.status()).await;
     assert_eq!(status.tool_calls, 0);
-    assert!(!status.forced);
+    let retry = timeout(
+        Duration::from_secs(2),
+        run.model().completion_request("schema").send(),
+    )
+    .await
+    .expect("a failed run cannot accept another prompt");
+    assert!(retry.is_err());
 }
 
 #[tokio::test]
@@ -253,10 +247,7 @@ async fn cancellation_releases_all_concurrent_native_callbacks() {
     .unwrap()
     .unwrap();
     let status = run.cancel().await;
-    assert!(
-        status.cancelled && status.exited && !status.forced,
-        "{status:?}"
-    );
+    assert!(status.cancelled && status.settled, "{status:?}");
     assert!(status.generation_error.is_some());
     assert_eq!(status.pending, 0);
     assert_eq!(status.resumed, 0);
@@ -311,7 +302,7 @@ async fn cancelling_one_conversation_keeps_another_pending_call_alive() {
     };
     assert_eq!(text.text, "survivor-0|survivor-1");
     let status = stopped(survivor.status()).await;
-    assert!(!status.cancelled && !status.forced);
+    assert!(!status.cancelled);
     assert_eq!(status.resumed, 2);
     assert_eq!(status.pending, 0);
 }
@@ -351,7 +342,7 @@ async fn rig_executes_each_native_call_once_and_records_matching_results() {
     let status = stopped(run.status()).await;
     assert_eq!(status.resumed, 2);
     assert_eq!(status.pending, 0);
-    assert!(!status.cancelled && !status.forced);
+    assert!(!status.cancelled);
 }
 
 #[tokio::test]
@@ -372,7 +363,6 @@ async fn scoped_prompt_executes_tools_through_the_standard_rig_client() {
     let status = stopped(status).await;
     assert_eq!(status.resumed, 2);
     assert_eq!(status.pending, 0);
-    assert!(!status.forced);
 }
 
 #[tokio::test]
@@ -391,7 +381,7 @@ async fn dropping_a_scoped_prompt_cancels_native_work_even_when_the_agent_surviv
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     let status = stopped(status).await;
-    assert!(status.cancelled && !status.forced);
+    assert!(status.cancelled);
     assert_eq!(status.pending, 0);
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     assert_eq!(probe.completed.load(Ordering::SeqCst), 0);
@@ -455,7 +445,6 @@ async fn cancelling_a_provider_future_stops_native_generation_with_owner_alive()
     assert!(task.await.unwrap_err().is_cancelled());
     let status = stopped(status).await;
     assert!(status.cancelled);
-    assert!(!status.forced);
     assert_eq!(status.pending, 0);
 }
 
@@ -499,10 +488,7 @@ async fn cancel_during_tool(scripted: bool) {
         status.generation_error.is_some(),
         "the native generation must terminate with an error after cancellation: {status:?}"
     );
-    assert!(
-        !status.forced,
-        "cooperative cancellation should settle: {status:?}"
-    );
+    assert!(status.settled);
     assert_eq!(status.pending, 0);
     assert_eq!(status.resumed, 0);
     assert_eq!(observed.calls.load(Ordering::SeqCst), 1);
@@ -649,4 +635,74 @@ async fn live_system_model_keeps_two_conversations_isolated() {
     let second_status = stopped(second.status()).await;
     assert_eq!(first_status.resumed, 1);
     assert_eq!(second_status.resumed, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires an available Apple Intelligence system model"]
+async fn live_reusable_model_streams_text_and_replays_history() {
+    use rig_core::streaming::StreamedAssistantContent;
+
+    let model = crate::CompletionModel::default();
+    let mut stream = model
+        .completion_request("Write three sentences about the city I chose, starting with its name.")
+        .message(Message::user("My chosen city is Kyoto."))
+        .message(Message::assistant("I will remember the city."))
+        .stream()
+        .await
+        .unwrap();
+    let mut deltas = Vec::new();
+    while let Some(item) = stream.next().await {
+        if let StreamedAssistantContent::Text(text) = item.unwrap() {
+            deltas.push(text.text);
+        }
+    }
+    assert!(deltas.len() > 1, "expected progressive text");
+    assert!(deltas.concat().contains("Kyoto"));
+}
+
+#[tokio::test]
+#[ignore = "requires an available Apple Intelligence system model"]
+async fn live_reusable_model_generates_a_constrained_object() {
+    let schema = json!({"title":"Forecast", "type":"object",
+        "properties":{"weather":{"type":"string","enum":["sun","rain"]},"chance":{"type":"number","minimum":0,"maximum":1}},
+        "required":["weather", "chance"], "additionalProperties":false});
+    let response = crate::CompletionModel::default()
+        .completion_request("The sky is sunny. What is the weather, and how likely is it?")
+        .output_schema(schema.try_into().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let [AssistantContent::Text(text)] = response.choice.as_slice() else {
+        panic!("expected one JSON object")
+    };
+    let answer: Value = serde_json::from_str(&text.text).unwrap();
+    assert_eq!(answer["weather"], "sun");
+    assert!((0.0..=1.0).contains(&answer["chance"].as_f64().unwrap()));
+}
+
+#[tokio::test]
+async fn cancelling_before_polling_does_not_offer_the_queued_tool() {
+    let run = start(true).await;
+    let probe = Probe::default();
+    let mut stream = run
+        .model()
+        .completion_request("cancel")
+        .tool(ToolDefinition {
+            name: "record".into(),
+            description: probe.description(),
+            parameters: probe.parameters(),
+        })
+        .stream()
+        .await
+        .unwrap();
+    let mut status = run.status();
+    timeout(
+        Duration::from_secs(5),
+        status.wait_for(|state| state.pending == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(run.cancel().await.cancelled);
+    assert!(matches!(stream.next().await, Some(Err(_))));
 }

@@ -1,87 +1,75 @@
 //! Apple Foundation Models provider for Rig 0.42.
 //!
-//! Create a [`Session`] for each agent run. Model clones share that session;
+//! Use [`CompletionModel::default`] to replay Rig history on each independent call.
+//! Create a [`Session`] to keep native callbacks alive for an agent run. Model clones share that session;
 //! create another session for another conversation. Use [`Session::run`] or
 //! [`Session::scope`] to cancel native work when the agent future or stream drops,
 //! including while Rig executes a tool.
 
-use std::{future::IntoFuture, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+#[cfg(all(test, target_os = "macos"))]
+mod handoff;
+mod native;
 
-use futures::stream;
+use futures::{stream, StreamExt};
+pub use native::{availability, Availability};
 use rig_core::{
     client::{completion::CompletionClient, ProviderClient, ProviderClientError},
     completion::{
         CompletionError, CompletionModel as RigCompletionModel, CompletionRequest,
         CompletionResponse, FinishReason, Usage,
     },
-    message::{AssistantContent, Message, ToolCall, ToolFunction, ToolResultContent, UserContent},
+    message::{AssistantContent, Message, ToolResultContent, UserContent},
     streaming::{
         RawStreamingChoice, RawStreamingToolCall, StreamFinal, StreamingCompletionResponse,
     },
 };
 use serde_json::{json, Value};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-    sync::{mpsc, watch, Mutex},
-};
+use std::{future::IntoFuture, sync::Arc};
+use tokio::sync::{mpsc, watch, Mutex, OwnedMutexGuard};
 
 const PROVIDER: &str = "apple";
 
 /// Apple's default on-device language model. Its version is managed by macOS.
 pub const SYSTEM: &str = "system";
 
-/// Helper compiled by Cargo. This build-machine path is for development; packaged
-/// applications must copy the executable and pass its installed path to [`Client::with_helper`].
-#[cfg(target_os = "macos")]
-pub const BUNDLED_HELPER: &str = env!("RIG_APPLE_BUILT_HELPER");
-
-/// Reusable helper configuration. Each [`Client::session`] starts an isolated native session.
+/// Reusable in-process client. Each [`Client::session`] starts an isolated native session.
 #[derive(Clone, Debug)]
-pub struct Client {
-    helper: PathBuf,
-}
+pub struct Client;
 
 impl Client {
-    /// Use `RIG_APPLE_HELPER` if set, otherwise the helper compiled by Cargo.
+    /// Use the system model, without a helper executable or credentials.
     pub fn new() -> Result<Self, ProviderClientError> {
-        if let Some(helper) = std::env::var_os("RIG_APPLE_HELPER") {
-            return Ok(Self::with_helper(helper));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Ok(Self::with_helper(BUNDLED_HELPER))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
+        if cfg!(target_os = "macos") {
+            Ok(Self)
+        } else {
             Err(ProviderClientError::InvalidConfiguration(
                 "Apple Foundation Models requires macOS 26 or later",
             ))
         }
     }
 
-    /// Configure an installed helper, for example one copied into an application bundle.
-    pub fn with_helper(path: impl Into<PathBuf>) -> Self {
-        Self {
-            helper: path.into(),
-        }
-    }
-
     /// Start one native session and check system-model availability.
     pub async fn session(&self) -> Result<Session, CompletionError> {
-        Session::spawn(Command::new(&self.helper)).await
+        Ok(Session(Shared::new(false)?))
     }
 }
 
 impl ProviderClient for Client {
-    type Input = PathBuf;
+    type Input = ();
     type Error = ProviderClientError;
 
     fn from_env() -> Result<Self, Self::Error> {
         Self::new()
     }
-    fn from_val(input: Self::Input) -> Result<Self, Self::Error> {
-        Ok(Self::with_helper(input))
+    fn from_val(_: ()) -> Result<Self, Self::Error> {
+        Self::new()
+    }
+}
+
+impl CompletionClient for Client {
+    type CompletionModel = CompletionModel;
+    fn completion_model(&self, model: impl Into<String>) -> CompletionModel {
+        CompletionModel(None, model.into())
     }
 }
 
@@ -96,138 +84,87 @@ pub struct NativeStatus {
     pub resumed: usize,
     /// Last reported count of callbacks waiting for a result.
     pub pending: usize,
-    /// Whether the helper acknowledged cooperative cancellation.
+    /// Whether the generation acknowledged cooperative cancellation.
     pub cancelled: bool,
     /// Native generation error reported during cancellation, when available.
     pub generation_error: Option<String>,
-    /// Whether the helper exceeded the cancellation grace period and was killed.
-    pub forced: bool,
-    /// Whether the helper process has exited and been reaped.
-    pub exited: bool,
+    /// Whether the native run has settled, including pending callbacks.
+    pub settled: bool,
 }
 
 struct Shared {
-    commands: mpsc::UnboundedSender<Value>,
-    state: Mutex<State>,
+    run: native::Run,
+    state: Arc<Mutex<State>>,
     status: watch::Receiver<NativeStatus>,
 }
 
 struct State {
     events: mpsc::UnboundedReceiver<Value>,
-    phase: Phase,
+    pending: Option<(String, String)>,
+    tools: Vec<String>,
 }
 
-enum Phase {
-    New,
-    Waiting { id: String, name: String },
-    Done,
+impl State {
+    fn content(&mut self, event: &Value) -> Result<RawStreamingChoice, CompletionError> {
+        if event["kind"] == "delta" {
+            return Ok(RawStreamingChoice::Message(
+                field(event, "text")?.to_owned(),
+            ));
+        }
+        let id = field(event, "id")?.to_owned();
+        let name = field(event, "name")?.to_owned();
+        let arguments: Value = serde_json::from_str(field(event, "arguments")?)?;
+        if id.is_empty() || !arguments.is_object() || !self.tools.contains(&name) {
+            return Err(CompletionError::ResponseError(
+                "Invalid Apple tool call".into(),
+            ));
+        }
+        let call = RawStreamingToolCall::new(id.clone(), name.clone(), arguments);
+        self.pending = Some((id, name));
+
+        Ok(RawStreamingChoice::ToolCall(call))
+    }
 }
 
 /// Owns cancellation for one native generation across all Rig tool rounds.
 pub struct Session(Arc<Shared>);
 
-/// Rig's completion model, scoped to its [`Session`] owner.
+/// Rig's completion model. By default each call uses the supplied history in a fresh native run.
+/// A model from a [`Session`] instead resumes pending callbacks on the same run.
 #[derive(Clone)]
-pub struct CompletionModel(Arc<Shared>, String);
+pub struct CompletionModel(Option<Arc<Shared>>, String);
+
+impl Default for CompletionModel {
+    fn default() -> Self {
+        Self(None, SYSTEM.into())
+    }
+}
+
+impl Shared {
+    /// Own the in-process Apple model for one run. Only unit tests request scripted generation.
+    fn new(scripted: bool) -> Result<Arc<Self>, CompletionError> {
+        let (sender, events) = mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(NativeStatus::default());
+        let run = native::Run::new(sender, status_tx, scripted)?;
+        Ok(Arc::new(Self {
+            run,
+            state: Arc::new(Mutex::new(State {
+                events,
+                pending: None,
+                tools: Vec::new(),
+            })),
+            status,
+        }))
+    }
+}
 
 impl Session {
-    /// Spawn the separately compiled macOS helper. The command is injectable for packaging and tests.
-    pub async fn spawn(mut command: Command) -> Result<Self, CompletionError> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(error)?;
-        let mut input = child.stdin.take().expect("piped stdin");
-        let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        let (commands, mut incoming) = mpsc::unbounded_channel::<Value>();
-        let (events, output) = mpsc::unbounded_channel();
-        let (status_tx, status) = watch::channel(NativeStatus::default());
-        tokio::spawn(async move {
-            let mut cancelling = false;
-            let mut commands_open = true;
-            let deadline = tokio::time::sleep(Duration::from_secs(2));
-            tokio::pin!(deadline);
-            let outcome: Result<(), String> = async {
-                loop {
-                    tokio::select! {
-                        command = incoming.recv(), if commands_open => {
-                            commands_open = command.is_some();
-                            let command = command.unwrap_or_else(|| json!({"kind": "cancel"}));
-                            if command["kind"] == "cancel" {
-                                if cancelling { continue; }
-                                cancelling = true;
-                                deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(2));
-                            }
-                            let mut data = serde_json::to_vec(&command).map_err(|e| e.to_string())?;
-                            data.push(b'\n');
-                            input.write_all(&data).await.map_err(|e| e.to_string())?;
-                        }
-                        line = lines.next_line() => {
-                            let Some(line) = line.map_err(|e| e.to_string())? else { break; };
-                            let event: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                            status_tx.send_modify(|status| {
-                                match event["kind"].as_str() {
-                                    Some("generating") => status.generating = true,
-                                    Some("tool") => { status.tool_calls += 1; status.pending += 1; }
-                                    Some("cancelled") => {
-                                        status.cancelled = true;
-                                        status.generation_error = event["generation_error"].as_str().map(str::to_owned);
-                                    }
-                                    _ => {}
-                                }
-                                if let Some(n) = event["pending"].as_u64() { status.pending = n as usize; }
-                                if let Some(n) = event["resumed"].as_u64() { status.resumed = n as usize; }
-                            });
-                            let _ = events.send(event);
-                        }
-                        _ = &mut deadline, if cancelling => {
-                            status_tx.send_modify(|status| status.forced = true);
-                            child.start_kill().map_err(|e| e.to_string())?;
-                            break;
-                        }
-                    }
-                }
-                Ok(())
-            }.await;
-            if let Err(message) = outcome {
-                let _ = events.send(json!({"kind": "error", "message": message}));
-                let _ = child.start_kill();
-            }
-            let _ = child.wait().await;
-            status_tx.send_modify(|status| status.exited = true);
-        });
-        let run = Self(Arc::new(Shared {
-            commands,
-            state: Mutex::new(State {
-                events: output,
-                phase: Phase::New,
-            }),
-            status,
-        }));
-        let ready = run
-            .0
-            .state
-            .lock()
-            .await
-            .events
-            .recv()
-            .await
-            .ok_or_else(|| error("helper exited before readiness"))?;
-        if ready["kind"] != "ready" || ready["available"] != true {
-            return Err(error(format!("Apple model unavailable: {ready}")));
-        }
-        Ok(run)
-    }
-
     /// Access the system model for low-level completion requests.
     pub fn model(&self) -> CompletionModel {
         self.completion_model(SYSTEM)
     }
 
-    /// Observe helper progress and shutdown, including pending native callbacks.
+    /// Observe generation progress and shutdown, including pending native callbacks.
     pub fn status(&self) -> watch::Receiver<NativeStatus> {
         self.0.status.clone()
     }
@@ -249,11 +186,11 @@ impl Session {
         })
     }
 
-    /// Request cooperative native cancellation and wait until the helper exits.
+    /// Request cooperative native cancellation and wait until all callbacks settle.
     pub async fn cancel(&self) -> NativeStatus {
-        let _ = self.0.commands.send(json!({"kind": "cancel"}));
+        self.0.run.cancel();
         let mut status = self.status();
-        let _ = status.wait_for(|status| status.exited).await;
+        let _ = status.wait_for(|status| status.settled).await;
         let result = status.borrow().clone();
         result
     }
@@ -263,22 +200,28 @@ impl CompletionClient for Session {
     type CompletionModel = CompletionModel;
 
     fn completion_model(&self, model: impl Into<String>) -> Self::CompletionModel {
-        CompletionModel(self.0.clone(), model.into())
+        CompletionModel(Some(self.0.clone()), model.into())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.0.commands.send(json!({"kind": "cancel"}));
+        self.0.run.cancel();
     }
 }
 
-struct CancelOnDrop(Option<mpsc::UnboundedSender<Value>>);
+// Holding the lock across one Rig response prevents a second caller from stealing its events.
+struct Turn {
+    shared: Arc<Shared>,
+    state: OwnedMutexGuard<State>,
+    terminal: Option<StreamFinal>,
+    cancel_on_drop: bool,
+}
 
-impl Drop for CancelOnDrop {
+impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(commands) = &self.0 {
-            let _ = commands.send(json!({"kind": "cancel"}));
+        if self.cancel_on_drop {
+            self.shared.run.cancel();
         }
     }
 }
@@ -288,17 +231,43 @@ impl RigCompletionModel for CompletionModel {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, CompletionError> {
-        let mut state = self.0.state.try_lock().map_err(|_| {
+        let mut response = self.stream(request).await?;
+        while let Some(item) = response.next().await {
+            item?;
+        }
+        Ok(response.into())
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse, CompletionError> {
+        let shared = match &self.0 {
+            Some(shared) => shared.clone(),
+            None => Shared::new(false)?,
+        };
+        let state = shared.state.clone().try_lock_owned().map_err(|_| {
             error("one active request per session; create a session per conversation")
         })?;
-        let mut cancellation = CancelOnDrop(Some(self.0.commands.clone()));
+        let mut turn = Turn {
+            shared,
+            state,
+            terminal: None,
+            cancel_on_drop: true,
+        };
+        if turn.shared.status.borrow().settled {
+            return Err(error("this session has completed; create a new session"));
+        }
         if self.1 != SYSTEM {
             return Err(error(format!("unsupported model: {}; use SYSTEM", self.1)));
         }
         request.validate_message_content()?;
-        let command = match &state.phase {
-            Phase::New => start_command(&request)?,
-            Phase::Waiting { id, name } => {
+        let command = match &turn.state.pending {
+            None => {
+                turn.state.tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
+                start_command(&request)?
+            }
+            Some((id, name)) => {
                 let Some(Message::User { content }) = request.chat_history.last() else {
                     return Err(error("expected the pending tool result"));
                 };
@@ -310,117 +279,142 @@ impl RigCompletionModel for CompletionModel {
                         "tool result belongs to a different call or conversation",
                     ));
                 }
-                let output = result
-                    .content
-                    .iter()
-                    .map(|content| match content {
-                        ToolResultContent::Text(text) => Ok(text.text.clone()),
-                        ToolResultContent::Json { value } => Ok(value.to_string()),
-                        _ => Err(error("only text and JSON tool results are supported")),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join("\n");
+                let output = tool_output(&result.content)?;
                 json!({"kind": "result", "id": id, "output": output})
             }
-            Phase::Done => return Err(error("this session has completed; create a new session")),
         };
-        self.0.commands.send(command).map_err(error)?;
-        while let Some(event) = state.events.recv().await {
-            let (choice, reason) = match event["kind"].as_str() {
-                Some("tool") => {
-                    let id = field(&event, "id")?.to_owned();
-                    let name = field(&event, "name")?.to_owned();
-                    let arguments = serde_json::from_str(field(&event, "arguments")?)?;
-                    let call =
-                        ToolCall::from_wire(id.clone(), ToolFunction::new(name.clone(), arguments));
-                    state.phase = Phase::Waiting { id, name };
-                    (
-                        vec![AssistantContent::ToolCall(call)],
-                        FinishReason::ToolCalls,
-                    )
-                }
-                Some("done") => {
-                    state.phase = Phase::Done;
-                    (
-                        vec![AssistantContent::text(field(&event, "text")?)],
-                        FinishReason::Stop,
-                    )
-                }
-                Some("error") => return Err(error(field(&event, "message")?)),
-                Some("cancelled") => return Err(error("Apple run cancelled")),
-                Some("generating" | "resumed") => continue,
-                _ => return Err(error("unexpected native helper event")),
+        turn.shared.run.send(&command)?;
+        let scoped = self.0.is_some();
+        let events = stream::try_unfold(Some(turn), move |turn| async move {
+            let Some(mut turn) = turn else {
+                return Ok(None);
             };
-            let mut response =
-                CompletionResponse::new(choice, Usage::new(), PROVIDER).with_finish_reason(reason);
-            response.raw = event;
-            cancellation.0 = None;
-            return Ok(response);
-        }
-        Err(error("native helper exited before completing the response"))
-    }
-
-    async fn stream(
-        &self,
-        request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse, CompletionError> {
-        // Text is buffered; each tool handoff is a separate Rig completion.
-        let response = self.completion(request).await?;
-        let mut items = Vec::new();
-        for content in &response.choice {
-            items.push(Ok(match content {
-                AssistantContent::Text(text) => RawStreamingChoice::Message(text.text.clone()),
-                AssistantContent::ToolCall(call) => {
-                    RawStreamingChoice::ToolCall(RawStreamingToolCall::new(
-                        call.id.as_str().to_owned(),
-                        call.function.name.clone(),
-                        call.function.arguments.clone(),
-                    ))
+            if let Some(terminal) = turn.terminal.take() {
+                return Ok(Some((RawStreamingChoice::FinalResponse(terminal), None)));
+            }
+            while let Some(event) = turn.state.events.recv().await {
+                if turn.shared.status.borrow().cancelled {
+                    return Err(error("Apple run cancelled"));
                 }
-                _ => return Err(error("unexpected native output")),
-            }));
-        }
-        let mut terminal = StreamFinal::new(PROVIDER, response.usage)
-            .with_optional_finish_reason(response.finish_reason());
-        terminal.raw = response.raw;
-        items.push(Ok(RawStreamingChoice::FinalResponse(terminal)));
+                match event["kind"].as_str() {
+                    Some("delta" | "tool") => {
+                        let choice = turn.state.content(&event)?;
+                        if matches!(choice, RawStreamingChoice::ToolCall(_)) {
+                            // Only an explicit session carries the callback across Rig calls. A reusable
+                            // model gets the actual result in the next request's transcript.
+                            turn.cancel_on_drop = !scoped;
+                            turn.terminal = Some(
+                                StreamFinal::new(PROVIDER, Usage::new())
+                                    .with_finish_reason(FinishReason::ToolCalls),
+                            );
+                        }
+                        return Ok(Some((choice, Some(turn))));
+                    }
+                    Some("done" | "refusal") => {
+                        turn.cancel_on_drop = false;
+                        let reason = if event["kind"] == "refusal" {
+                            FinishReason::ContentFilter
+                        } else {
+                            FinishReason::Stop
+                        };
+                        let input_tokens = event["input_tokens"].as_u64().unwrap_or_default();
+                        let output_tokens = event["output_tokens"].as_u64().unwrap_or_default();
+                        let usage = Usage {
+                            input_tokens,
+                            output_tokens,
+                            total_tokens: input_tokens + output_tokens,
+                            ..Usage::new()
+                        };
+                        let mut terminal =
+                            StreamFinal::new(PROVIDER, usage).with_finish_reason(reason);
+                        terminal.raw = event;
+                        return Ok(Some((RawStreamingChoice::FinalResponse(terminal), None)));
+                    }
+                    Some("error") => return Err(error(field(&event, "message")?)),
+                    Some("cancelled") => return Err(error("Apple run cancelled")),
+                    Some("generating" | "resumed") => continue,
+                    _ => return Err(error("unexpected native event")),
+                }
+            }
+            Err(error(
+                "native generation ended before completing the response",
+            ))
+        });
         Ok(StreamingCompletionResponse::stream(
             PROVIDER,
-            Box::pin(stream::iter(items)),
+            Box::pin(events),
         ))
     }
 }
 
+fn tool_output(content: &[ToolResultContent]) -> Result<String, CompletionError> {
+    content
+        .iter()
+        .map(|content| match content {
+            ToolResultContent::Text(text) => Ok(text.text.clone()),
+            ToolResultContent::Json { value } => Ok(value.to_string()),
+            _ => Err(error("only text and JSON tool results are supported")),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|parts| parts.join("\n"))
+}
+
 fn start_command(request: &CompletionRequest) -> Result<Value, CompletionError> {
-    if request.output_schema.is_some()
-        || request.tool_choice.is_some()
+    if request.output_schema.is_some() && !request.tools.is_empty() {
+        return Err(error("structured output and tools cannot be combined"));
+    }
+    if request.tool_choice.is_some()
         || request.additional_params.is_some()
         || !request.documents.is_empty()
         || request.temperature.is_some()
         || request.model.is_some()
     {
-        return Err(error("only default text generation and native tools are supported; structured output, tool choice, documents, temperature, model overrides and additional parameters are unsupported"));
+        return Err(error("tool choice, documents, temperature, model overrides and additional parameters are unsupported"));
     }
-    let mut instructions = Vec::new();
-    if let Some(preamble) = &request.preamble {
-        instructions.push(preamble.clone());
-    }
-    let mut prompt = None;
+    let unsupported =
+        || CompletionError::RequestError("Apple Intelligence needs a text conversation.".into());
+    let mut instructions = request
+        .preamble
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut messages = Vec::new();
     for message in &request.chat_history {
         match message {
-            Message::System { content } if prompt.is_none() => instructions.push(content.clone()),
-            Message::User { content } if prompt.is_none() => {
-                prompt = Some(content.iter().map(|part| match part {
-                    UserContent::Text(text) => Ok(text.text.clone()),
-                    _ => Err(error("a session must start with a text prompt")),
-                }).collect::<Result<Vec<_>, _>>()?.join("\n"));
+            Message::System { content } => instructions.push(content),
+            Message::User { content } => {
+                for part in content {
+                    match part {
+                        UserContent::Text(text) => {
+                            messages.push(json!({"role":"user", "content":text.text}));
+                        }
+                        UserContent::ToolResult(result) => {
+                            let content = tool_output(&result.content)?;
+                            messages.push(json!({"role":"tool", "id":result.wire_call_id(), "name":result.name, "content":content}));
+                        }
+                        _ => return Err(unsupported()),
+                    }
+                }
             }
-            _ => return Err(error("one user turn per session is supported; persisted history replay is not implemented")),
+            Message::Assistant { content, .. } => {
+                for part in content {
+                    match part {
+                        AssistantContent::Text(text) => {
+                            messages.push(json!({"role":"assistant", "content":text.text}));
+                        }
+                        AssistantContent::ToolCall(call) => {
+                            messages.push(json!({"role":"call", "id":call.wire_call_id(), "name":call.function.name, "content":call.function.arguments.to_string()}));
+                        }
+                        AssistantContent::Reasoning(_) => continue,
+                        AssistantContent::Image(_) => return Err(unsupported()),
+                    }
+                }
+            }
         }
     }
     Ok(
-        json!({"kind": "start", "prompt": prompt.ok_or_else(|| error("missing user prompt"))?,
-        "instructions": instructions.join("\n"), "tools": request.tools, "maxTokens": request.max_tokens}),
+        json!({"kind":"start", "instructions":instructions.join("\n"), "messages":messages, "tools":request.tools,
+          "maxTokens":request.max_tokens, "schema":request.output_schema}),
     )
 }
 
@@ -432,4 +426,76 @@ fn field<'a>(event: &'a Value, name: &str) -> Result<&'a str, CompletionError> {
 
 fn error(error: impl std::fmt::Display) -> CompletionError {
     CompletionError::ProviderError(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::completion::CompletionRequestBuilder;
+
+    #[test]
+    fn only_structured_calls_to_offered_tools_reach_rig() {
+        let mut state = State {
+            events: mpsc::unbounded_channel().1,
+            pending: None,
+            tools: vec!["lookup".into()],
+        };
+        let call = |name: &str, arguments: &str| json!({"kind":"tool", "name":name,"id":"native-1","arguments":arguments});
+        let text = json!({"kind":"delta", "text":call("lookup","{}").to_string()});
+
+        assert!(matches!(
+            state.content(&text).unwrap(),
+            RawStreamingChoice::Message(_)
+        ));
+        assert!(state.content(&call("unknown", "{}")).is_err());
+        assert!(state.content(&call("lookup", "[]")).is_err());
+        assert!(state.pending.is_none());
+        assert!(matches!(
+            state.content(&call("lookup", "{}")).unwrap(),
+            RawStreamingChoice::ToolCall(_)
+        ));
+        assert_eq!(state.pending, Some(("native-1".into(), "lookup".into())));
+    }
+
+    #[test]
+    fn a_tool_receipt_stays_separate_from_instructions_and_private_reasoning() {
+        // Arrange
+        let result = UserContent::tool_result(
+            "call-1",
+            "lookup",
+            vec![ToolResultContent::json(json!({"items":[]}))],
+        );
+        let request = CompletionRequestBuilder::new(
+            CompletionModel::default(),
+            Message::User {
+                content: vec![result],
+            },
+        )
+        .preamble("Answer with evidence.".into())
+        .message(Message::user("Which items?"))
+        .message(Message::Assistant {
+            id: None,
+            content: vec![
+                AssistantContent::reasoning("private"),
+                AssistantContent::tool_call("call-1", "lookup", json!({})),
+            ],
+        })
+        .build();
+
+        // Act
+        let input = start_command(&request).unwrap();
+
+        // Assert
+        assert_eq!(input["instructions"], "Answer with evidence.");
+        assert_eq!(input["messages"][0]["role"], "user");
+        assert_eq!(
+            input["messages"][1],
+            json!({"role":"call", "id":"call-1", "name":"lookup", "content":"{}"})
+        );
+        assert_eq!(
+            input["messages"][2],
+            json!({"role":"tool", "id":"call-1", "name":"lookup", "content":r#"{"items":[]}"#})
+        );
+        assert!(!input.to_string().contains("private"));
+    }
 }
